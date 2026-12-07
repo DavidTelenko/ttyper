@@ -63,6 +63,7 @@ FLAGS:
         --no-backtrack      Disable backtracking to completed words
         --sudden-death      Enable sudden death mode to restart on first error
         --no-backspace      Disable backspace
+    -t, --tape              Enable Monkeytype-style tape mode (single-line centered scrolling)
     -V, --version           Prints version information
 
 OPTIONS:
@@ -82,6 +83,7 @@ ARGS:
 | `ttyper`                       |   50 of the 200 most common english words |
 | `ttyper -w 100`                |  100 of the 200 most common English words |
 | `ttyper -w 100 -l english1000` | 100 of the 1000 most common English words |
+| `ttyper --tape`                | 50 English words in Monkeytype-style tape mode |
 | `ttyper --language-file lang`  |      50 random words from the file `lang` |
 | `ttyper text.txt`              |  contents of `text.txt` split at newlines |
 
@@ -137,6 +139,9 @@ The default values with explanations are below:
 ```toml
 # the language used when one is not manually specified
 default_language = "english200"
+
+# enable Monkeytype-style tape mode by default
+tape_mode = false
 
 [theme]
 # default style (this includes empty cells)

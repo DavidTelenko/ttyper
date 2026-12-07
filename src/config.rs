@@ -11,6 +11,7 @@ use serde::{
 #[serde(default)]
 pub struct Config {
     pub default_language: String,
+    pub tape_mode: bool,
     pub theme: Theme,
 }
 
@@ -18,6 +19,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             default_language: "english200".into(),
+            tape_mode: false,
             theme: Theme::default(),
         }
     }
@@ -346,5 +348,14 @@ mod tests {
         assert_eq!(border_type("thick"), BorderType::Thick);
         assert_eq!(border_type("quadrantinside"), BorderType::QuadrantInside);
         assert_eq!(border_type("quadrantoutside"), BorderType::QuadrantOutside);
+    }
+
+    #[test]
+    fn deserializes_tape_mode() {
+        let default_cfg: Config = toml::from_str("").expect("default config");
+        assert!(!default_cfg.tape_mode);
+
+        let tape_cfg: Config = toml::from_str("tape_mode = true").expect("tape config");
+        assert!(tape_cfg.tape_mode);
     }
 }

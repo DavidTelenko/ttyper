@@ -54,6 +54,7 @@ pub struct Test {
     pub backtracking_enabled: bool,
     pub sudden_death_enabled: bool,
     pub backspace_enabled: bool,
+    pub tape_mode: bool,
 }
 
 impl Test {
@@ -62,6 +63,7 @@ impl Test {
         backtracking_enabled: bool,
         sudden_death_enabled: bool,
         backspace_enabled: bool,
+        tape_mode: bool,
     ) -> Self {
         Self {
             words: words.into_iter().map(TestWord::from).collect(),
@@ -70,6 +72,7 @@ impl Test {
             backtracking_enabled,
             sudden_death_enabled,
             backspace_enabled,
+            tape_mode,
         }
     }
 

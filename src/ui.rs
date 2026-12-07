@@ -7,6 +7,7 @@ use crossterm::event::KeyEvent;
 use ratatui::{
     buffer::Buffer,
     layout::{Constraint, Direction, Layout, Rect},
+    style::Style,
     symbols::Marker,
     text::{Line, Span, Text},
     widgets::{Axis, Block, Borders, Chart, Dataset, GraphType, Paragraph, Widget},
@@ -74,9 +75,29 @@ impl Theme {
     }
 }
 
+fn tape_viewport(area: Rect) -> Rect {
+    let margin = if area.width >= 10 { 2 } else { 0 };
+    Rect {
+        x: area.x + margin,
+        y: area.y + area.height / 2,
+        width: area.width.saturating_sub(margin * 2),
+        height: if area.height > 0 { 1 } else { 0 },
+    }
+}
+
+pub fn tape_cursor_position(area: Rect) -> (u16, u16) {
+    let vp = tape_viewport(area);
+    (vp.x + vp.width / 2, vp.y)
+}
+
 impl ThemedWidget for &Test {
     fn render(self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         buf.set_style(area, theme.default);
+
+        if self.tape_mode {
+            render_tape_mode(self, area, buf, theme);
+            return;
+        }
 
         // Chunks
         let chunks = Layout::default()
@@ -131,6 +152,137 @@ impl ThemedWidget for &Test {
         );
         target.render(chunks[1], buf);
     }
+}
+
+fn render_tape_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
+    let vp = tape_viewport(area);
+    if vp.width == 0 || vp.height == 0 {
+        return;
+    }
+
+    // Subtle word progress counter centered above the tape
+    if vp.y >= area.y + 2 {
+        let counter = format!("{}/{}", test.current_word + 1, test.words.len());
+        let counter_span = Span::styled(counter, theme.prompt_untyped);
+        let counter_width = counter_span.width() as u16;
+        let counter_x = vp.x + vp.width.saturating_sub(counter_width) / 2;
+        buf.set_span(counter_x, vp.y - 2, &counter_span, vp.width);
+    }
+
+    let (spans, cursor_col) = build_tape_spans(&test.words, test.current_word, theme);
+    let line = slice_tape_line(spans, cursor_col, vp.width as usize);
+    buf.set_line(vp.x, vp.y, &line, vp.width);
+}
+
+fn build_tape_spans<'a>(
+    words: &'a [TestWord],
+    current_word: usize,
+    theme: &'a Theme,
+) -> (Vec<Span<'a>>, usize) {
+    let mut spans = Vec::new();
+    let mut cursor_col: usize = 0;
+
+    for word in &words[..current_word] {
+        let parts = split_typed_word(word);
+        let word_spans = word_parts_to_spans(parts, theme);
+        cursor_col += word_spans.iter().map(Span::width).sum::<usize>();
+        spans.extend(word_spans);
+    }
+
+    let parts_current = split_current_word(&words[current_word]);
+    let mut found_cursor = false;
+    for (text, status) in parts_current {
+        let style = status_to_style(status, theme);
+        let span = Span::styled(text, style);
+        if status == Status::Cursor {
+            found_cursor = true;
+        } else if !found_cursor {
+            cursor_col += span.width();
+        }
+        spans.push(span);
+    }
+
+    if current_word + 1 < words.len() || !found_cursor {
+        let space_style = if !found_cursor {
+            status_to_style(Status::Cursor, theme)
+        } else {
+            theme.prompt_untyped
+        };
+        spans.push(Span::styled(" ", space_style));
+    }
+
+    for (idx, word) in words[current_word + 1..].iter().enumerate() {
+        spans.push(Span::styled(word.text.clone(), theme.prompt_untyped));
+        if current_word + 1 + idx + 1 < words.len() {
+            spans.push(Span::styled(" ", theme.prompt_untyped));
+        }
+    }
+
+    (spans, cursor_col)
+}
+
+fn slice_tape_line<'a>(
+    spans: Vec<Span<'a>>,
+    cursor_col: usize,
+    viewport_width: usize,
+) -> Line<'a> {
+    if viewport_width == 0 {
+        return Line::default();
+    }
+
+    let center_offset = viewport_width / 2;
+    let mut result_spans: Vec<Span<'a>> = Vec::new();
+    let mut emitted_cols: usize = 0;
+
+    let skip_cols = if cursor_col < center_offset {
+        let pad = center_offset - cursor_col;
+        result_spans.push(Span::raw(" ".repeat(pad)));
+        emitted_cols += pad;
+        0
+    } else {
+        cursor_col - center_offset
+    };
+
+    let mut tape_col: usize = 0;
+    for span in spans {
+        if emitted_cols >= viewport_width {
+            break;
+        }
+        let style = span.style;
+        let mut chunk = String::new();
+        for g in span.styled_graphemes(Style::default()) {
+            let w = Span::raw(g.symbol).width();
+            if tape_col + w <= skip_cols {
+                tape_col += w;
+                continue;
+            }
+            if tape_col < skip_cols {
+                let visible_part = (tape_col + w) - skip_cols;
+                let pad = visible_part.min(viewport_width.saturating_sub(emitted_cols));
+                if pad > 0 {
+                    if !chunk.is_empty() {
+                        result_spans.push(Span::styled(std::mem::take(&mut chunk), style));
+                    }
+                    result_spans.push(Span::raw(" ".repeat(pad)));
+                    emitted_cols += pad;
+                }
+                tape_col += w;
+                continue;
+            }
+            if emitted_cols + w > viewport_width {
+                emitted_cols = viewport_width;
+                break;
+            }
+            chunk.push_str(g.symbol);
+            tape_col += w;
+            emitted_cols += w;
+        }
+        if !chunk.is_empty() {
+            result_spans.push(Span::styled(chunk, style));
+        }
+    }
+
+    Line::from(result_spans)
 }
 
 fn words_to_spans<'a>(
@@ -248,20 +400,23 @@ fn split_typed_word(word: &TestWord) -> Vec<(String, Status)> {
     parts
 }
 
+fn status_to_style(status: Status, theme: &Theme) -> Style {
+    match status {
+        Status::Correct => theme.prompt_correct,
+        Status::Incorrect => theme.prompt_incorrect,
+        Status::Untyped => theme.prompt_untyped,
+        Status::CurrentUntyped => theme.prompt_current_untyped,
+        Status::CurrentCorrect => theme.prompt_current_correct,
+        Status::CurrentIncorrect => theme.prompt_current_incorrect,
+        Status::Cursor => theme.prompt_current_untyped.patch(theme.prompt_cursor),
+        Status::Overtyped => theme.prompt_incorrect,
+    }
+}
+
 fn word_parts_to_spans(parts: Vec<(String, Status)>, theme: &Theme) -> Vec<Span<'_>> {
     let mut spans = Vec::new();
     for (text, status) in parts {
-        let style = match status {
-            Status::Correct => theme.prompt_correct,
-            Status::Incorrect => theme.prompt_incorrect,
-            Status::Untyped => theme.prompt_untyped,
-            Status::CurrentUntyped => theme.prompt_current_untyped,
-            Status::CurrentCorrect => theme.prompt_current_correct,
-            Status::CurrentIncorrect => theme.prompt_current_incorrect,
-            Status::Cursor => theme.prompt_current_untyped.patch(theme.prompt_cursor),
-            Status::Overtyped => theme.prompt_incorrect,
-        };
-
+        let style = status_to_style(status, theme);
         spans.push(Span::styled(text, style));
     }
     spans.push(Span::styled(" ", theme.prompt_untyped));
@@ -506,6 +661,118 @@ mod tests {
                 let (word, expected) = setup(case);
                 let got = split_current_word(&word);
                 assert_eq!(got, expected);
+            }
+        }
+    }
+
+    mod tape_mode {
+        use super::*;
+
+        fn render_tape_row(test: &Test, width: u16, height: u16) -> (Buffer, u16, u16) {
+            let area = Rect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            let theme = Theme::default();
+            theme.apply_to(test).render(area, &mut buf);
+            let (cx, cy) = tape_cursor_position(area);
+            (buf, cx, cy)
+        }
+
+        fn row_string(buf: &Buffer, y: u16, width: u16) -> String {
+            (0..width)
+                .map(|x| buf.get(x, y).symbol().to_string())
+                .collect()
+        }
+
+        #[test]
+        fn starts_with_first_letter_at_center_and_shifts_each_letter() {
+            let mut test = Test::new(
+                vec!["hello".into(), "world".into()],
+                true,
+                false,
+                true,
+                true,
+            );
+
+            // Before typing: 'h' is at center
+            let (buf, cx, cy) = render_tape_row(&test, 24, 7);
+            assert_eq!(buf.get(cx, cy).symbol(), "h");
+            assert_eq!(buf.get(cx + 1, cy).symbol(), "e");
+            assert_eq!(buf.get(cx - 1, cy).symbol(), " ");
+
+            // Type 'h': 'h' shifts left of center, 'e' moves to center
+            test.words[0].progress = "h".into();
+            let (buf, cx, cy) = render_tape_row(&test, 24, 7);
+            assert_eq!(buf.get(cx - 1, cy).symbol(), "h");
+            assert_eq!(buf.get(cx, cy).symbol(), "e");
+            assert_eq!(buf.get(cx + 1, cy).symbol(), "l");
+
+            // Finish typing "hello": trailing space is at center, "hello" is to its left
+            test.words[0].progress = "hello".into();
+            let (buf, cx, cy) = render_tape_row(&test, 24, 7);
+            assert_eq!(buf.get(cx, cy).symbol(), " ");
+            assert_eq!(buf.get(cx - 5, cy).symbol(), "h");
+            assert_eq!(buf.get(cx - 1, cy).symbol(), "o");
+            assert_eq!(buf.get(cx + 1, cy).symbol(), "w");
+
+            // Overtype "hellox": 'x' is left of center, trailing space stays at center
+            test.words[0].progress = "hellox".into();
+            let (buf, cx, cy) = render_tape_row(&test, 24, 7);
+            assert_eq!(buf.get(cx, cy).symbol(), " ");
+            assert_eq!(buf.get(cx - 1, cy).symbol(), "x");
+            assert_eq!(buf.get(cx - 6, cy).symbol(), "h");
+            assert_eq!(buf.get(cx + 1, cy).symbol(), "w");
+
+            // Advance to next word "world": 'w' is now at center
+            test.words[0].progress = "hello".into();
+            test.current_word = 1;
+            let (buf, cx, cy) = render_tape_row(&test, 24, 7);
+            assert_eq!(buf.get(cx, cy).symbol(), "w");
+            assert_eq!(buf.get(cx - 1, cy).symbol(), " ");
+            assert_eq!(buf.get(cx - 6, cy).symbol(), "h");
+        }
+
+        #[test]
+        fn scrolls_past_left_edge_when_tape_exceeds_half_width() {
+            let mut test = Test::new(
+                vec![
+                    "alpha".into(),
+                    "bravo".into(),
+                    "charlie".into(),
+                    "delta".into(),
+                ],
+                true,
+                false,
+                true,
+                true,
+            );
+            test.words[0].progress = "alpha".into();
+            test.words[1].progress = "bravo".into();
+            test.words[2].progress = "char".into();
+            test.current_word = 2;
+
+            let (buf, cx, cy) = render_tape_row(&test, 20, 5);
+            assert_eq!(buf.get(cx, cy).symbol(), "l");
+            assert_eq!(buf.get(cx - 1, cy).symbol(), "r");
+            assert_eq!(buf.get(cx + 1, cy).symbol(), "i");
+            let rendered = row_string(&buf, cy, 20);
+            assert!(rendered.contains("charlie"));
+        }
+
+        #[test]
+        fn handles_wide_unicode_characters_without_misalignment() {
+            let mut test = Test::new(vec!["한글".into(), "테스트".into()], true, false, true, true);
+            test.words[0].progress = "한".into();
+
+            let (buf, cx, cy) = render_tape_row(&test, 20, 5);
+            assert_eq!(buf.get(cx, cy).symbol(), "글");
+            assert_eq!(buf.get(cx - 2, cy).symbol(), "한");
+        }
+
+        #[test]
+        fn handles_tiny_terminal_without_panicking() {
+            let test = Test::new(vec!["hello".into()], true, false, true, true);
+            for (w, h) in [(0, 0), (1, 1), (4, 2), (9, 3)] {
+                let _ = render_tape_row(&test, w, h);
             }
         }
     }
