@@ -10,10 +10,14 @@ authors = ["Max Niederman <max@maxniederman.com>"]
 edition = "2021"
 
 [dependencies]
+base64 = "^0.22"
 clap = { version = "^4.5", features = ["derive"] }
 clap_complete = "^4.5"
 dirs = "^5.0"
 crossterm = "^0.27"
+flate2 = { version = "^1.0", default-features = false, features = ["rust_backend"] }
+fontdb = "^0.16"
+fontdue = "^0.9"
 rust-embed = "^8.2"
 toml = "^0.8"
 

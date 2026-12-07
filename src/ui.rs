@@ -75,7 +75,20 @@ impl Theme {
     }
 }
 
-fn tape_viewport(area: Rect) -> Rect {
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TapeRenderOptions {
+    /// Override the column centered in the tape viewport (for cell-level smooth scrolling).
+    pub scroll_col: Option<usize>,
+    /// Leave the tape text cells blank when Kitty graphics renders the tape on top.
+    pub suppress_tape_text: bool,
+}
+
+pub struct TestView<'a> {
+    pub test: &'a Test,
+    pub tape_options: TapeRenderOptions,
+}
+
+pub(crate) fn tape_viewport(area: Rect) -> Rect {
     let margin = if area.width >= 10 { 2 } else { 0 };
     Rect {
         x: area.x + margin,
@@ -85,32 +98,49 @@ fn tape_viewport(area: Rect) -> Rect {
     }
 }
 
+pub(crate) fn hybrid_tape_viewport(area: Rect) -> Rect {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+    Rect {
+        x: chunks[0].x + 1,
+        y: chunks[0].y + 1,
+        width: chunks[0].width.saturating_sub(2),
+        height: if chunks[0].height >= 3 { 1 } else { 0 },
+    }
+}
+
 pub fn tape_cursor_position(area: Rect) -> (u16, u16) {
     let vp = tape_viewport(area);
     (vp.x + vp.width / 2, vp.y)
 }
 
 pub fn hybrid_cursor_position(area: Rect) -> (u16, u16) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(6)])
-        .split(area);
-    let inner_x = chunks[0].x + 1;
-    let inner_y = chunks[0].y + 1;
-    let inner_width = chunks[0].width.saturating_sub(2);
-    (inner_x + inner_width / 2, inner_y)
+    let vp = hybrid_tape_viewport(area);
+    (vp.x + vp.width / 2, vp.y)
 }
 
 impl ThemedWidget for &Test {
     fn render(self, area: Rect, buf: &mut Buffer, theme: &Theme) {
+        TestView {
+            test: self,
+            tape_options: TapeRenderOptions::default(),
+        }
+        .render(area, buf, theme);
+    }
+}
+
+impl ThemedWidget for TestView<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         buf.set_style(area, theme.default);
 
-        match self.display_mode {
+        match self.test.display_mode {
             DisplayMode::Tape => {
-                render_tape_mode(self, area, buf, theme);
+                render_tape_mode(self.test, area, buf, theme, self.tape_options);
             }
             DisplayMode::Hybrid => {
-                render_hybrid_mode(self, area, buf, theme);
+                render_hybrid_mode(self.test, area, buf, theme, self.tape_options);
             }
             DisplayMode::Default => {
                 // Chunks
@@ -129,12 +159,12 @@ impl ThemedWidget for &Test {
                     area: chunks[0],
                 };
                 input.draw_inner(
-                    &Line::from(self.words[self.current_word].progress.clone()),
+                    &Line::from(self.test.words[self.test.current_word].progress.clone()),
                     buf,
                 );
                 input.render(buf);
 
-                render_prompt_box(self, chunks[1], buf, theme);
+                render_prompt_box(self.test, chunks[1], buf, theme);
             }
         }
     }
@@ -178,7 +208,13 @@ fn render_prompt_box(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
     target.render(area, buf);
 }
 
-fn render_hybrid_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
+fn render_hybrid_mode(
+    test: &Test,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &Theme,
+    options: TapeRenderOptions,
+) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(3), Constraint::Min(6)])
@@ -194,9 +230,10 @@ fn render_hybrid_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) 
     };
 
     let inner = tape_block.block.inner(chunks[0]);
-    if inner.width > 0 && inner.height > 0 {
+    if inner.width > 0 && inner.height > 0 && !options.suppress_tape_text {
         let (spans, cursor_col) = build_tape_spans(&test.words, test.current_word, theme);
-        let line = slice_tape_line(spans, cursor_col, inner.width as usize);
+        let center_col = options.scroll_col.unwrap_or(cursor_col);
+        let line = slice_tape_line(spans, center_col, inner.width as usize);
         tape_block.draw_inner(&line, buf);
     }
     tape_block.render(buf);
@@ -204,7 +241,13 @@ fn render_hybrid_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) 
     render_prompt_box(test, chunks[1], buf, theme);
 }
 
-fn render_tape_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
+fn render_tape_mode(
+    test: &Test,
+    area: Rect,
+    buf: &mut Buffer,
+    theme: &Theme,
+    options: TapeRenderOptions,
+) {
     let vp = tape_viewport(area);
     if vp.width == 0 || vp.height == 0 {
         return;
@@ -219,12 +262,15 @@ fn render_tape_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
         buf.set_span(counter_x, vp.y - 2, &counter_span, vp.width);
     }
 
-    let (spans, cursor_col) = build_tape_spans(&test.words, test.current_word, theme);
-    let line = slice_tape_line(spans, cursor_col, vp.width as usize);
-    buf.set_line(vp.x, vp.y, &line, vp.width);
+    if !options.suppress_tape_text {
+        let (spans, cursor_col) = build_tape_spans(&test.words, test.current_word, theme);
+        let center_col = options.scroll_col.unwrap_or(cursor_col);
+        let line = slice_tape_line(spans, center_col, vp.width as usize);
+        buf.set_line(vp.x, vp.y, &line, vp.width);
+    }
 }
 
-fn build_tape_spans<'a>(
+pub(crate) fn build_tape_spans<'a>(
     words: &'a [TestWord],
     current_word: usize,
     theme: &'a Theme,
@@ -874,6 +920,49 @@ mod tests {
                 let mut buf = Buffer::empty(area);
                 theme.apply_to(&test).render(area, &mut buf);
             }
+        }
+
+        #[test]
+        fn tape_render_options_supports_custom_scroll_col_and_text_suppression() {
+            let mut test = Test::new(
+                vec!["hello".into(), "world".into()],
+                true,
+                false,
+                true,
+                DisplayMode::Tape,
+            );
+            test.words[0].progress = "hello".into();
+            test.current_word = 1; // logical cursor_col is 6 ('w')
+
+            let area = Rect::new(0, 0, 24, 7);
+            let theme = Theme::default();
+            let (cx, cy) = tape_cursor_position(area);
+
+            // Render at intermediate scroll_col = 2 ('l' of "hello" centered)
+            let mut buf = Buffer::empty(area);
+            theme
+                .apply_to(TestView {
+                    test: &test,
+                    tape_options: TapeRenderOptions {
+                        scroll_col: Some(2),
+                        suppress_tape_text: false,
+                    },
+                })
+                .render(area, &mut buf);
+            assert_eq!(buf.get(cx, cy).symbol(), "l");
+
+            // Render with suppress_tape_text = true: tape row stays blank
+            let mut suppressed = Buffer::empty(area);
+            theme
+                .apply_to(TestView {
+                    test: &test,
+                    tape_options: TapeRenderOptions {
+                        scroll_col: None,
+                        suppress_tape_text: true,
+                    },
+                })
+                .render(area, &mut suppressed);
+            assert_eq!(suppressed.get(cx, cy).symbol(), " ");
         }
     }
 }

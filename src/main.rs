@@ -1,9 +1,14 @@
 mod config;
+mod kitty;
+mod smooth;
 mod test;
 mod ui;
 
 use config::{Config, DisplayMode};
+use kitty::{KittyCapabilities, KittyTapeRenderer};
+use smooth::SmoothScroller;
 use test::{results::Results, Test};
+use ui::{TapeRenderOptions, TestView};
 
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::{generate, Shell};
@@ -26,6 +31,7 @@ use std::{
     num,
     path::PathBuf,
     str,
+    time::{Duration, Instant},
 };
 
 #[derive(RustEmbed)]
@@ -81,6 +87,10 @@ struct Opt {
     /// Enable hybrid mode (scrolling tape on top, all words below)
     #[arg(long, conflicts_with = "tape")]
     hybrid: bool,
+
+    /// Disable smooth scrolling in tape and hybrid modes
+    #[arg(long)]
+    no_smooth_scroll: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -204,41 +214,59 @@ enum State {
     Results(Results),
 }
 
+fn tape_viewport_for_mode(
+    display_mode: DisplayMode,
+    area: ratatui::layout::Rect,
+) -> Option<ratatui::layout::Rect> {
+    match display_mode {
+        DisplayMode::Tape => Some(ui::tape_viewport(area)),
+        DisplayMode::Hybrid => Some(ui::hybrid_tape_viewport(area)),
+        DisplayMode::Default => None,
+    }
+}
+
 impl State {
     fn render_into<B: ratatui::backend::Backend>(
         &self,
         terminal: &mut Terminal<B>,
         config: &Config,
+        tape_options: TapeRenderOptions,
     ) -> io::Result<()> {
         match self {
             State::Test(test) => {
                 terminal.draw(|f| {
                     let area = f.size();
-                    f.render_widget(config.theme.apply_to(test), area);
+                    f.render_widget(
+                        config.theme.apply_to(TestView { test, tape_options }),
+                        area,
+                    );
 
-                    // Position cursor for IME composition support
-                    match test.display_mode {
-                        DisplayMode::Tape => {
-                            let (cursor_x, cursor_y) = ui::tape_cursor_position(area);
-                            f.set_cursor(cursor_x, cursor_y);
-                        }
-                        DisplayMode::Hybrid => {
-                            let (cursor_x, cursor_y) = ui::hybrid_cursor_position(area);
-                            f.set_cursor(cursor_x, cursor_y);
-                        }
-                        DisplayMode::Default => {
-                            let chunks = Layout::default()
-                                .direction(Direction::Vertical)
-                                .constraints([Constraint::Length(3), Constraint::Length(6)])
-                                .split(area);
-                            let inner_x = chunks[0].x + 1;
-                            let inner_y = chunks[0].y + 1;
-                            let progress_width = ratatui::text::Line::from(
-                                test.words[test.current_word].progress.as_str(),
-                            )
-                            .width() as u16;
-                            let max_cursor_x = chunks[0].right().saturating_sub(2);
-                            f.set_cursor((inner_x + progress_width).min(max_cursor_x), inner_y);
+                    // Position cursor for IME composition support (skip in Kitty pixel mode
+                    // so ratatui doesn't re-show the hardware cursor and make it jump)
+                    if !tape_options.suppress_tape_text {
+                        match test.display_mode {
+                            DisplayMode::Tape => {
+                                let (cursor_x, cursor_y) = ui::tape_cursor_position(area);
+                                f.set_cursor(cursor_x, cursor_y);
+                            }
+                            DisplayMode::Hybrid => {
+                                let (cursor_x, cursor_y) = ui::hybrid_cursor_position(area);
+                                f.set_cursor(cursor_x, cursor_y);
+                            }
+                            DisplayMode::Default => {
+                                let chunks = Layout::default()
+                                    .direction(Direction::Vertical)
+                                    .constraints([Constraint::Length(3), Constraint::Length(6)])
+                                    .split(area);
+                                let inner_x = chunks[0].x + 1;
+                                let inner_y = chunks[0].y + 1;
+                                let progress_width = ratatui::text::Line::from(
+                                    test.words[test.current_word].progress.as_str(),
+                                )
+                                .width() as u16;
+                                let max_cursor_x = chunks[0].right().saturating_sub(2);
+                                f.set_cursor((inner_x + progress_width).min(max_cursor_x), inner_y);
+                            }
                         }
                     }
                 })?;
@@ -306,6 +334,34 @@ fn main() -> io::Result<()> {
         config.effective_display_mode()
     };
 
+    let smooth_scroll_enabled = config.smooth_scroll
+        && !opt.no_smooth_scroll
+        && matches!(display_mode, DisplayMode::Tape | DisplayMode::Hybrid);
+
+    let (mut kitty_renderer, smooth_scroll_debug) = if smooth_scroll_enabled {
+        match KittyCapabilities::probe() {
+            Ok(caps) => {
+                let info = format!(
+                    "pixel-level Kitty graphics (cell={}x{}, tmux={})",
+                    caps.cell_size.width, caps.cell_size.height, caps.in_tmux
+                );
+                match KittyTapeRenderer::try_new(caps, config.tape_font.as_deref()) {
+                    Some(renderer) => (Some(renderer), info),
+                    None => (
+                        None,
+                        "cell-level fallback (Kitty supported, but failed to load monospace font)"
+                            .to_string(),
+                    ),
+                }
+            }
+            Err(reason) => (None, format!("cell-level fallback ({reason})")),
+        }
+    } else {
+        (None, "disabled".to_string())
+    };
+
+    let mut scroller = SmoothScroller::new(config.smooth_scroll_speed);
+
     let mut state = State::Test(Test::new(
         contents,
         !opt.no_backtrack,
@@ -314,96 +370,244 @@ fn main() -> io::Result<()> {
         display_mode,
     ));
 
-    state.render_into(&mut terminal, &config)?;
-    loop {
-        let event = event::read()?;
+    let make_tape_options = |scroller: &SmoothScroller, has_kitty: bool| -> TapeRenderOptions {
+        if has_kitty {
+            TapeRenderOptions {
+                scroll_col: None,
+                suppress_tape_text: true,
+            }
+        } else if smooth_scroll_enabled {
+            TapeRenderOptions {
+                scroll_col: Some(scroller.current_col.round().max(0.0) as usize),
+                suppress_tape_text: false,
+            }
+        } else {
+            TapeRenderOptions::default()
+        }
+    };
 
-        // handle exit controls
-        match event {
-            Event::Key(KeyEvent {
-                code: KeyCode::Char('c'),
-                kind: KeyEventKind::Press,
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            }) => break,
-            Event::Key(KeyEvent {
-                code: KeyCode::Esc,
-                kind: KeyEventKind::Press,
-                modifiers: KeyModifiers::NONE,
-                ..
-            }) => match state {
-                State::Test(ref test) => {
-                    state = State::Results(Results::from(test));
+    state.render_into(
+        &mut terminal,
+        &config,
+        make_tape_options(&scroller, kitty_renderer.is_some()),
+    )?;
+    if let (State::Test(ref test), Some(ref mut renderer)) = (&state, &mut kitty_renderer) {
+        if let Some(vp) = tape_viewport_for_mode(test.display_mode, terminal.size()?) {
+            let (spans, cursor_col) =
+                ui::build_tape_spans(&test.words, test.current_word, &config.theme);
+            renderer.update_content(
+                &mut io::stdout(),
+                &spans,
+                vp,
+                cursor_col as f64,
+                scroller.current_col,
+            )?;
+        }
+    }
+
+    'main: loop {
+        let mut events = Vec::new();
+        let animating =
+            smooth_scroll_enabled && matches!(state, State::Test(_)) && scroller.is_animating();
+
+        if animating {
+            if event::poll(Duration::from_millis(8))? {
+                events.push(event::read()?);
+                while event::poll(Duration::ZERO)? {
+                    events.push(event::read()?);
                 }
-                State::Results(_) => break,
-            },
-            _ => {}
+            }
+        } else {
+            events.push(event::read()?);
         }
 
-        match state {
-            State::Test(ref mut test) => {
-                if let Event::Key(key) = event {
-                    test.handle_key(key);
-                    if test.complete {
-                        state = State::Results(Results::from(&*test));
+        let mut content_changed = false;
+
+        for event in events {
+            // handle exit controls
+            match event {
+                Event::Key(KeyEvent {
+                    code: KeyCode::Char('c'),
+                    kind: KeyEventKind::Press,
+                    modifiers: KeyModifiers::CONTROL,
+                    ..
+                }) => break 'main,
+                Event::Key(KeyEvent {
+                    code: KeyCode::Esc,
+                    kind: KeyEventKind::Press,
+                    modifiers: KeyModifiers::NONE,
+                    ..
+                }) => match state {
+                    State::Test(ref test) => {
+                        if let Some(ref mut renderer) = kitty_renderer {
+                            renderer.clear(&mut io::stdout())?;
+                        }
+                        scroller.snap_to(0.0, Instant::now());
+                        state = State::Results(Results::from(test));
+                        content_changed = true;
+                        continue;
+                    }
+                    State::Results(_) => break 'main,
+                },
+                Event::Resize(_, _) => {
+                    if let Some(ref mut renderer) = kitty_renderer {
+                        renderer.invalidate();
+                    }
+                    content_changed = true;
+                }
+                _ => {}
+            }
+
+            match state {
+                State::Test(ref mut test) => {
+                    if let Event::Key(key) = event {
+                        test.handle_key(key);
+                        content_changed = true;
+                        if test.complete {
+                            if let Some(ref mut renderer) = kitty_renderer {
+                                renderer.clear(&mut io::stdout())?;
+                            }
+                            scroller.snap_to(0.0, Instant::now());
+                            state = State::Results(Results::from(&*test));
+                        } else if smooth_scroll_enabled {
+                            let now = Instant::now();
+                            let (_, cursor_col) = ui::build_tape_spans(
+                                &test.words,
+                                test.current_word,
+                                &config.theme,
+                            );
+                            if test.current_word == 0 && test.words[0].events.is_empty() {
+                                scroller.snap_to(cursor_col as f64, now);
+                            } else {
+                                scroller.set_target(cursor_col as f64, now);
+                            }
+                        }
+                    }
+                }
+                State::Results(ref result) => match event {
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char('r'),
+                        kind: KeyEventKind::Press,
+                        modifiers: KeyModifiers::NONE,
+                        ..
+                    }) => {
+                        let new_contents = opt.gen_contents().expect(
+                            "Couldn't get test contents. Make sure the specified language actually exists.",
+                        );
+                        if new_contents.is_empty() {
+                            continue;
+                        }
+                        scroller.snap_to(0.0, Instant::now());
+                        state = State::Test(Test::new(
+                            new_contents,
+                            !opt.no_backtrack,
+                            opt.sudden_death,
+                            !opt.no_backspace,
+                            display_mode,
+                        ));
+                        content_changed = true;
+                    }
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char('p'),
+                        kind: KeyEventKind::Press,
+                        modifiers: KeyModifiers::NONE,
+                        ..
+                    }) => {
+                        if result.missed_words.is_empty() {
+                            continue;
+                        }
+                        // repeat each missed word 5 times
+                        let mut practice_words: Vec<String> = (result.missed_words)
+                            .iter()
+                            .flat_map(|w| vec![w.clone(); 5])
+                            .collect();
+                        practice_words.shuffle(&mut thread_rng());
+                        scroller.snap_to(0.0, Instant::now());
+                        state = State::Test(Test::new(
+                            practice_words,
+                            !opt.no_backtrack,
+                            opt.sudden_death,
+                            !opt.no_backspace,
+                            display_mode,
+                        ));
+                        content_changed = true;
+                    }
+                    Event::Key(KeyEvent {
+                        code: KeyCode::Char('q'),
+                        kind: KeyEventKind::Press,
+                        modifiers: KeyModifiers::NONE,
+                        ..
+                    }) => break 'main,
+                    _ => {}
+                },
+            }
+        }
+
+        let snap_threshold = kitty_renderer
+            .as_ref()
+            .map(|r| 0.5 / r.cell_width().max(1) as f64)
+            .unwrap_or(0.05);
+
+        if content_changed {
+            if smooth_scroll_enabled && matches!(state, State::Test(_)) {
+                scroller.tick(Instant::now(), snap_threshold);
+            }
+            state.render_into(
+                &mut terminal,
+                &config,
+                make_tape_options(&scroller, kitty_renderer.is_some()),
+            )?;
+            if let (State::Test(ref test), Some(ref mut renderer)) = (&state, &mut kitty_renderer)
+            {
+                if let Some(vp) = tape_viewport_for_mode(test.display_mode, terminal.size()?) {
+                    let (spans, cursor_col) =
+                        ui::build_tape_spans(&test.words, test.current_word, &config.theme);
+                    renderer.update_content(
+                        &mut io::stdout(),
+                        &spans,
+                        vp,
+                        cursor_col as f64,
+                        scroller.current_col,
+                    )?;
+                }
+            }
+        } else if smooth_scroll_enabled {
+            if let State::Test(ref test) = state {
+                let prev_cell = scroller.current_col.round().max(0.0) as usize;
+                if scroller.tick(Instant::now(), snap_threshold) {
+                    if let Some(ref mut renderer) = kitty_renderer {
+                        if let Some(vp) =
+                            tape_viewport_for_mode(test.display_mode, terminal.size()?)
+                        {
+                            let (spans, _) = ui::build_tape_spans(
+                                &test.words,
+                                test.current_word,
+                                &config.theme,
+                            );
+                            renderer.update_scroll(
+                                &mut io::stdout(),
+                                &spans,
+                                vp,
+                                scroller.current_col,
+                            )?;
+                        }
+                    } else {
+                        let next_cell = scroller.current_col.round().max(0.0) as usize;
+                        if next_cell != prev_cell {
+                            state.render_into(
+                                &mut terminal,
+                                &config,
+                                make_tape_options(&scroller, false),
+                            )?;
+                        }
                     }
                 }
             }
-            State::Results(ref result) => match event {
-                Event::Key(KeyEvent {
-                    code: KeyCode::Char('r'),
-                    kind: KeyEventKind::Press,
-                    modifiers: KeyModifiers::NONE,
-                    ..
-                }) => {
-                    let new_contents = opt.gen_contents().expect(
-                        "Couldn't get test contents. Make sure the specified language actually exists.",
-                    );
-                    if new_contents.is_empty() {
-                        continue;
-                    }
-                    state = State::Test(Test::new(
-                        new_contents,
-                        !opt.no_backtrack,
-                        opt.sudden_death,
-                        !opt.no_backspace,
-                        display_mode,
-                    ));
-                }
-                Event::Key(KeyEvent {
-                    code: KeyCode::Char('p'),
-                    kind: KeyEventKind::Press,
-                    modifiers: KeyModifiers::NONE,
-                    ..
-                }) => {
-                    if result.missed_words.is_empty() {
-                        continue;
-                    }
-                    // repeat each missed word 5 times
-                    let mut practice_words: Vec<String> = (result.missed_words)
-                        .iter()
-                        .flat_map(|w| vec![w.clone(); 5])
-                        .collect();
-                    practice_words.shuffle(&mut thread_rng());
-                    state = State::Test(Test::new(
-                        practice_words,
-                        !opt.no_backtrack,
-                        opt.sudden_death,
-                        !opt.no_backspace,
-                        display_mode,
-                    ));
-                }
-                Event::Key(KeyEvent {
-                    code: KeyCode::Char('q'),
-                    kind: KeyEventKind::Press,
-                    modifiers: KeyModifiers::NONE,
-                    ..
-                }) => break,
-                _ => {}
-            },
         }
+    }
 
-        state.render_into(&mut terminal, &config)?;
+    if let Some(ref mut renderer) = kitty_renderer {
+        let _ = renderer.clear(&mut io::stdout());
     }
 
     terminal::disable_raw_mode()?;
@@ -413,6 +617,10 @@ fn main() -> io::Result<()> {
         cursor::Show,
         terminal::LeaveAlternateScreen,
     )?;
+
+    if opt.debug {
+        eprintln!("smooth_scroll: {smooth_scroll_debug}");
+    }
 
     Ok(())
 }
@@ -436,6 +644,7 @@ mod tests {
             no_backspace: false,
             tape: false,
             hybrid: false,
+            no_smooth_scroll: false,
             command: None,
         }
     }

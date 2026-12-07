@@ -22,6 +22,9 @@ pub struct Config {
     pub default_language: String,
     pub display_mode: DisplayMode,
     pub tape_mode: bool,
+    pub smooth_scroll: bool,
+    pub smooth_scroll_speed: f64,
+    pub tape_font: Option<String>,
     pub theme: Theme,
 }
 
@@ -43,6 +46,9 @@ impl Default for Config {
             default_language: "english200".into(),
             display_mode: DisplayMode::Default,
             tape_mode: false,
+            smooth_scroll: true,
+            smooth_scroll_speed: 15.0,
+            tape_font: None,
             theme: Theme::default(),
         }
     }
@@ -387,5 +393,25 @@ mod tests {
         let hybrid_cfg: Config =
             toml::from_str(r#"display_mode = "hybrid""#).expect("hybrid config");
         assert_eq!(hybrid_cfg.effective_display_mode(), DisplayMode::Hybrid);
+    }
+
+    #[test]
+    fn deserializes_smooth_scroll_options() {
+        let default_cfg: Config = toml::from_str("").expect("default config");
+        assert!(default_cfg.smooth_scroll);
+        assert_eq!(default_cfg.smooth_scroll_speed, 15.0);
+        assert!(default_cfg.tape_font.is_none());
+
+        let custom_cfg: Config = toml::from_str(
+            r#"
+            smooth_scroll = false
+            smooth_scroll_speed = 14.5
+            tape_font = "JetBrains Mono"
+            "#,
+        )
+        .expect("custom smooth scroll config");
+        assert!(!custom_cfg.smooth_scroll);
+        assert_eq!(custom_cfg.smooth_scroll_speed, 14.5);
+        assert_eq!(custom_cfg.tape_font.as_deref(), Some("JetBrains Mono"));
     }
 }
