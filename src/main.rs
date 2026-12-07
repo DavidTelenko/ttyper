@@ -2,7 +2,7 @@ mod config;
 mod test;
 mod ui;
 
-use config::Config;
+use config::{Config, DisplayMode};
 use test::{results::Results, Test};
 
 use clap::{CommandFactory, Parser, Subcommand};
@@ -75,8 +75,12 @@ struct Opt {
     no_backspace: bool,
 
     /// Enable Monkeytype-style tape mode (single-line centered scrolling)
-    #[arg(short, long)]
+    #[arg(short, long, conflicts_with = "hybrid")]
     tape: bool,
+
+    /// Enable hybrid mode (scrolling tape on top, all words below)
+    #[arg(long, conflicts_with = "tape")]
+    hybrid: bool,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -213,22 +217,29 @@ impl State {
                     f.render_widget(config.theme.apply_to(test), area);
 
                     // Position cursor for IME composition support
-                    if test.tape_mode {
-                        let (cursor_x, cursor_y) = ui::tape_cursor_position(area);
-                        f.set_cursor(cursor_x, cursor_y);
-                    } else {
-                        let chunks = Layout::default()
-                            .direction(Direction::Vertical)
-                            .constraints([Constraint::Length(3), Constraint::Length(6)])
-                            .split(area);
-                        let inner_x = chunks[0].x + 1;
-                        let inner_y = chunks[0].y + 1;
-                        let progress_width = ratatui::text::Line::from(
-                            test.words[test.current_word].progress.as_str(),
-                        )
-                        .width() as u16;
-                        let max_cursor_x = chunks[0].right().saturating_sub(2);
-                        f.set_cursor((inner_x + progress_width).min(max_cursor_x), inner_y);
+                    match test.display_mode {
+                        DisplayMode::Tape => {
+                            let (cursor_x, cursor_y) = ui::tape_cursor_position(area);
+                            f.set_cursor(cursor_x, cursor_y);
+                        }
+                        DisplayMode::Hybrid => {
+                            let (cursor_x, cursor_y) = ui::hybrid_cursor_position(area);
+                            f.set_cursor(cursor_x, cursor_y);
+                        }
+                        DisplayMode::Default => {
+                            let chunks = Layout::default()
+                                .direction(Direction::Vertical)
+                                .constraints([Constraint::Length(3), Constraint::Length(6)])
+                                .split(area);
+                            let inner_x = chunks[0].x + 1;
+                            let inner_y = chunks[0].y + 1;
+                            let progress_width = ratatui::text::Line::from(
+                                test.words[test.current_word].progress.as_str(),
+                            )
+                            .width() as u16;
+                            let max_cursor_x = chunks[0].right().saturating_sub(2);
+                            f.set_cursor((inner_x + progress_width).min(max_cursor_x), inner_y);
+                        }
                     }
                 })?;
             }
@@ -287,14 +298,20 @@ fn main() -> io::Result<()> {
     )?;
     terminal.clear()?;
 
-    let tape_mode = opt.tape || config.tape_mode;
+    let display_mode = if opt.hybrid {
+        DisplayMode::Hybrid
+    } else if opt.tape {
+        DisplayMode::Tape
+    } else {
+        config.effective_display_mode()
+    };
 
     let mut state = State::Test(Test::new(
         contents,
         !opt.no_backtrack,
         opt.sudden_death,
         !opt.no_backspace,
-        tape_mode,
+        display_mode,
     ));
 
     state.render_into(&mut terminal, &config)?;
@@ -350,7 +367,7 @@ fn main() -> io::Result<()> {
                         !opt.no_backtrack,
                         opt.sudden_death,
                         !opt.no_backspace,
-                        tape_mode,
+                        display_mode,
                     ));
                 }
                 Event::Key(KeyEvent {
@@ -373,7 +390,7 @@ fn main() -> io::Result<()> {
                         !opt.no_backtrack,
                         opt.sudden_death,
                         !opt.no_backspace,
-                        tape_mode,
+                        display_mode,
                     ));
                 }
                 Event::Key(KeyEvent {
@@ -418,6 +435,7 @@ mod tests {
             sudden_death: false,
             no_backspace: false,
             tape: false,
+            hybrid: false,
             command: None,
         }
     }

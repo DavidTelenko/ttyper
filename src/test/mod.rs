@@ -1,5 +1,6 @@
 pub mod results;
 
+use crate::config::DisplayMode;
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::fmt;
 use std::time::Instant;
@@ -54,7 +55,7 @@ pub struct Test {
     pub backtracking_enabled: bool,
     pub sudden_death_enabled: bool,
     pub backspace_enabled: bool,
-    pub tape_mode: bool,
+    pub display_mode: DisplayMode,
 }
 
 impl Test {
@@ -63,7 +64,7 @@ impl Test {
         backtracking_enabled: bool,
         sudden_death_enabled: bool,
         backspace_enabled: bool,
-        tape_mode: bool,
+        display_mode: DisplayMode,
     ) -> Self {
         Self {
             words: words.into_iter().map(TestWord::from).collect(),
@@ -72,7 +73,7 @@ impl Test {
             backtracking_enabled,
             sudden_death_enabled,
             backspace_enabled,
-            tape_mode,
+            display_mode,
         }
     }
 

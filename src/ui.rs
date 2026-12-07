@@ -1,4 +1,4 @@
-use crate::config::Theme;
+use crate::config::{DisplayMode, Theme};
 
 use super::test::{results, Test, TestWord};
 
@@ -90,68 +90,118 @@ pub fn tape_cursor_position(area: Rect) -> (u16, u16) {
     (vp.x + vp.width / 2, vp.y)
 }
 
+pub fn hybrid_cursor_position(area: Rect) -> (u16, u16) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+    let inner_x = chunks[0].x + 1;
+    let inner_y = chunks[0].y + 1;
+    let inner_width = chunks[0].width.saturating_sub(2);
+    (inner_x + inner_width / 2, inner_y)
+}
+
 impl ThemedWidget for &Test {
     fn render(self, area: Rect, buf: &mut Buffer, theme: &Theme) {
         buf.set_style(area, theme.default);
 
-        if self.tape_mode {
-            render_tape_mode(self, area, buf, theme);
-            return;
-        }
-
-        // Chunks
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Length(6)])
-            .split(area);
-
-        // Sections
-        let input = SizedBlock {
-            block: Block::default()
-                .title(Line::from(vec![Span::styled("Input", theme.title)]))
-                .borders(Borders::ALL)
-                .border_type(theme.border_type)
-                .border_style(theme.input_border),
-            area: chunks[0],
-        };
-        input.draw_inner(
-            &Line::from(self.words[self.current_word].progress.clone()),
-            buf,
-        );
-        input.render(buf);
-
-        let target_lines: Vec<Line> = {
-            let words = words_to_spans(&self.words, self.current_word, theme);
-
-            let mut lines: Vec<Line> = Vec::new();
-            let mut current_line: Vec<Span> = Vec::new();
-            let mut current_width = 0;
-            for word in words {
-                let word_width: usize = word.iter().map(|s| s.width()).sum();
-
-                if current_width + word_width > chunks[1].width as usize - 2 {
-                    current_line.push(Span::raw("\n"));
-                    lines.push(Line::from(current_line.clone()));
-                    current_line.clear();
-                    current_width = 0;
-                }
-
-                current_line.extend(word);
-                current_width += word_width;
+        match self.display_mode {
+            DisplayMode::Tape => {
+                render_tape_mode(self, area, buf, theme);
             }
-            lines.push(Line::from(current_line));
+            DisplayMode::Hybrid => {
+                render_hybrid_mode(self, area, buf, theme);
+            }
+            DisplayMode::Default => {
+                // Chunks
+                let chunks = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([Constraint::Length(3), Constraint::Length(6)])
+                    .split(area);
 
-            lines
-        };
-        let target = Paragraph::new(target_lines).block(
-            Block::default()
-                .title(Span::styled("Prompt", theme.title))
-                .borders(Borders::ALL)
-                .border_type(theme.border_type)
-                .border_style(theme.prompt_border),
-        );
-        target.render(chunks[1], buf);
+                // Sections
+                let input = SizedBlock {
+                    block: Block::default()
+                        .title(Line::from(vec![Span::styled("Input", theme.title)]))
+                        .borders(Borders::ALL)
+                        .border_type(theme.border_type)
+                        .border_style(theme.input_border),
+                    area: chunks[0],
+                };
+                input.draw_inner(
+                    &Line::from(self.words[self.current_word].progress.clone()),
+                    buf,
+                );
+                input.render(buf);
+
+                render_prompt_box(self, chunks[1], buf, theme);
+            }
+        }
     }
+}
+
+fn render_prompt_box(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
+    let inner_width = area.width.saturating_sub(2) as usize;
+    let target_lines: Vec<Line> = if inner_width == 0 {
+        Vec::new()
+    } else {
+        let words = words_to_spans(&test.words, test.current_word, theme);
+
+        let mut lines: Vec<Line> = Vec::new();
+        let mut current_line: Vec<Span> = Vec::new();
+        let mut current_width = 0;
+        for word in words {
+            let word_width: usize = word.iter().map(|s| s.width()).sum();
+
+            if current_width + word_width > inner_width {
+                current_line.push(Span::raw("\n"));
+                lines.push(Line::from(current_line.clone()));
+                current_line.clear();
+                current_width = 0;
+            }
+
+            current_line.extend(word);
+            current_width += word_width;
+        }
+        lines.push(Line::from(current_line));
+
+        lines
+    };
+
+    let target = Paragraph::new(target_lines).block(
+        Block::default()
+            .title(Span::styled("Prompt", theme.title))
+            .borders(Borders::ALL)
+            .border_type(theme.border_type)
+            .border_style(theme.prompt_border),
+    );
+    target.render(area, buf);
+}
+
+fn render_hybrid_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(6)])
+        .split(area);
+
+    let tape_block = SizedBlock {
+        block: Block::default()
+            .title(Line::from(vec![Span::styled("Tape", theme.title)]))
+            .borders(Borders::ALL)
+            .border_type(theme.border_type)
+            .border_style(theme.input_border),
+        area: chunks[0],
+    };
+
+    let inner = tape_block.block.inner(chunks[0]);
+    if inner.width > 0 && inner.height > 0 {
+        let (spans, cursor_col) = build_tape_spans(&test.words, test.current_word, theme);
+        let line = slice_tape_line(spans, cursor_col, inner.width as usize);
+        tape_block.draw_inner(&line, buf);
+    }
+    tape_block.render(buf);
+
+    render_prompt_box(test, chunks[1], buf, theme);
 }
 
 fn render_tape_mode(test: &Test, area: Rect, buf: &mut Buffer, theme: &Theme) {
@@ -690,7 +740,7 @@ mod tests {
                 true,
                 false,
                 true,
-                true,
+                DisplayMode::Tape,
             );
 
             // Before typing: 'h' is at center
@@ -743,7 +793,7 @@ mod tests {
                 true,
                 false,
                 true,
-                true,
+                DisplayMode::Tape,
             );
             test.words[0].progress = "alpha".into();
             test.words[1].progress = "bravo".into();
@@ -760,7 +810,13 @@ mod tests {
 
         #[test]
         fn handles_wide_unicode_characters_without_misalignment() {
-            let mut test = Test::new(vec!["한글".into(), "테스트".into()], true, false, true, true);
+            let mut test = Test::new(
+                vec!["한글".into(), "테스트".into()],
+                true,
+                false,
+                true,
+                DisplayMode::Tape,
+            );
             test.words[0].progress = "한".into();
 
             let (buf, cx, cy) = render_tape_row(&test, 20, 5);
@@ -770,9 +826,53 @@ mod tests {
 
         #[test]
         fn handles_tiny_terminal_without_panicking() {
-            let test = Test::new(vec!["hello".into()], true, false, true, true);
+            let test = Test::new(vec!["hello".into()], true, false, true, DisplayMode::Tape);
             for (w, h) in [(0, 0), (1, 1), (4, 2), (9, 3)] {
                 let _ = render_tape_row(&test, w, h);
+            }
+        }
+
+        #[test]
+        fn hybrid_mode_renders_tape_on_top_and_prompt_below() {
+            let mut test = Test::new(
+                vec!["hello".into(), "world".into(), "rust".into()],
+                true,
+                false,
+                true,
+                DisplayMode::Hybrid,
+            );
+            test.words[0].progress = "he".into();
+
+            let area = Rect::new(0, 0, 40, 12);
+            let mut buf = Buffer::empty(area);
+            let theme = Theme::default();
+            theme.apply_to(&test).render(area, &mut buf);
+
+            // Top box has Tape title and centered cursor on 'l'
+            let top_border = row_string(&buf, 0, 40);
+            assert!(top_border.contains("Tape"));
+
+            let (cx, cy) = hybrid_cursor_position(area);
+            assert_eq!(cy, 1);
+            assert_eq!(buf.get(cx - 2, cy).symbol(), "h");
+            assert_eq!(buf.get(cx - 1, cy).symbol(), "e");
+            assert_eq!(buf.get(cx, cy).symbol(), "l");
+
+            // Bottom box has Prompt title and shows all words
+            let prompt_border = row_string(&buf, 3, 40);
+            assert!(prompt_border.contains("Prompt"));
+            let prompt_row = row_string(&buf, 4, 40);
+            assert!(prompt_row.contains("hello world rust"));
+        }
+
+        #[test]
+        fn hybrid_mode_handles_tiny_terminal_without_panicking() {
+            let test = Test::new(vec!["hello".into()], true, false, true, DisplayMode::Hybrid);
+            let theme = Theme::default();
+            for (w, h) in [(0, 0), (1, 1), (4, 4), (9, 6)] {
+                let area = Rect::new(0, 0, w, h);
+                let mut buf = Buffer::empty(area);
+                theme.apply_to(&test).render(area, &mut buf);
             }
         }
     }

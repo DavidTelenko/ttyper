@@ -7,18 +7,41 @@ use serde::{
     Deserialize,
 };
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DisplayMode {
+    #[default]
+    Default,
+    Tape,
+    Hybrid,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub default_language: String,
+    pub display_mode: DisplayMode,
     pub tape_mode: bool,
     pub theme: Theme,
+}
+
+impl Config {
+    pub fn effective_display_mode(&self) -> DisplayMode {
+        if self.display_mode != DisplayMode::Default {
+            self.display_mode
+        } else if self.tape_mode {
+            DisplayMode::Tape
+        } else {
+            DisplayMode::Default
+        }
+    }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             default_language: "english200".into(),
+            display_mode: DisplayMode::Default,
             tape_mode: false,
             theme: Theme::default(),
         }
@@ -351,11 +374,18 @@ mod tests {
     }
 
     #[test]
-    fn deserializes_tape_mode() {
+    fn deserializes_display_and_tape_mode() {
         let default_cfg: Config = toml::from_str("").expect("default config");
-        assert!(!default_cfg.tape_mode);
+        assert_eq!(default_cfg.effective_display_mode(), DisplayMode::Default);
 
-        let tape_cfg: Config = toml::from_str("tape_mode = true").expect("tape config");
-        assert!(tape_cfg.tape_mode);
+        let tape_bool_cfg: Config = toml::from_str("tape_mode = true").expect("tape bool config");
+        assert_eq!(tape_bool_cfg.effective_display_mode(), DisplayMode::Tape);
+
+        let tape_cfg: Config = toml::from_str(r#"display_mode = "tape""#).expect("tape config");
+        assert_eq!(tape_cfg.effective_display_mode(), DisplayMode::Tape);
+
+        let hybrid_cfg: Config =
+            toml::from_str(r#"display_mode = "hybrid""#).expect("hybrid config");
+        assert_eq!(hybrid_cfg.effective_display_mode(), DisplayMode::Hybrid);
     }
 }
